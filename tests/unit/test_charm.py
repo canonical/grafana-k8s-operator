@@ -149,6 +149,19 @@ def test_config_is_updated_with_database_relation(ctx, base_state, peer_relation
         # THEN we get grafana-config.ini updated with config
         assert config.read() == DATABASE_CONFIG_INI.format(model.uuid, model.uuid)
 
+
+def test_upgrade_with_database_not_created_yet(ctx, base_state, peer_relation):
+    # GIVEN a database relation on which the database has not been provided yet
+    database_rel = Relation("pgsql", remote_app_name="pgsql")
+    state = replace(base_state, relations={database_rel, peer_relation})
+
+    # WHEN the charm is upgraded
+    out = ctx.run(ctx.on.upgrade_charm(), state)
+
+    # THEN no database info is stored
+    assert "database" not in out.get_relation(peer_relation.id).local_app_data
+
+
 def test_dashboard_path_is_initialized(ctx, base_state, peer_relation):
     # GIVEN grafana source and metrics relations
     grafana_source_rel = Relation("grafana-source", remote_app_name="prometheus")

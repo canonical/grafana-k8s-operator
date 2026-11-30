@@ -249,6 +249,8 @@ class GrafanaCharm(CharmBase):
         if self._db is not None:
             self.framework.observe(self._db.on.database_created, self._on_database_changed)
             self.framework.observe(self._db.on.endpoints_changed, self._on_database_changed)
+            # Refresh the stored connection info (e.g. new fields) on charm upgrades
+            self.framework.observe(self.on.upgrade_charm, self._on_database_changed)
         self.framework.observe(
             self.grafana_auth_requirer.on.auth_conf_available,  # pyright: ignore
             self._on_grafana_auth_conf_available,
@@ -535,6 +537,9 @@ class GrafanaCharm(CharmBase):
             # fetch_relation_data() returns a dict of {relation_id: {values}}. Since there is only one db relation, we can
             # just take the 0 element
             data = list(self._db.fetch_relation_data().values())[0]
+            # On upgrade_charm, the database may not have been created yet
+            if not {"endpoints", "username", "password"} <= data.keys():
+                return
 
             db_info = {
                 "type": self._db_type,
