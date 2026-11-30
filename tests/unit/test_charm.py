@@ -150,6 +150,40 @@ def test_config_is_updated_with_database_relation(ctx, base_state, peer_relation
         assert config.read() == DATABASE_CONFIG_INI.format(model.uuid, model.uuid)
 
 
+@mark.parametrize(
+    "tls_content, expected_tls_ini",
+    (
+        ({"tls": "True"}, "ssl_mode = require\n"),
+        ({"tls": "False"}, ""),
+    ),
+)
+def test_config_is_updated_with_tls_database_relation(
+    ctx, base_state, peer_relation, tls_content, expected_tls_ini
+):
+    # GIVEN a database relation that also publishes TLS info
+    tls_secret = Secret(tls_content)
+    database_rel = Relation(
+        "pgsql",
+        remote_app_name="pgsql",
+        remote_app_data={**DB_CONFIG, "secret-tls": tls_secret.id},
+    )
+    model = Model("somemodel")
+    state = replace(
+        base_state,
+        model=model,
+        relations={database_rel, peer_relation},
+        secrets={DB_SECRET, tls_secret},
+    )
+
+    # WHEN running a relation_changed event
+    with ctx(ctx.on.relation_changed(database_rel), state) as mgr:
+        mgr.run()
+        container = mgr.charm.unit.get_container("grafana")
+        # THEN the database section sets the SSL mode matching the published TLS info
+        expected_ini = DATABASE_CONFIG_INI.format(model.uuid, model.uuid)[:-1] + expected_tls_ini + "\n"
+        assert container.pull(CONFIG_PATH).read() == expected_ini
+
+
 def test_upgrade_with_database_not_created_yet(ctx, base_state, peer_relation):
     # GIVEN a database relation on which the database has not been provided yet
     database_rel = Relation("pgsql", remote_app_name="pgsql")

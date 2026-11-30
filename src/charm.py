@@ -547,6 +547,7 @@ class GrafanaCharm(CharmBase):
                 "name": self._db_name,
                 "user": data['username'],
                 "password": data['password'],
+                "tls": data.get('tls', "False"),
             }
         else:
             db_info = {}

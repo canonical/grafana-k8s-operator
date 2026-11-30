@@ -84,6 +84,13 @@ class GrafanaConfig:
 
         return " || ".join(role_paths)
 
+    def _db_tls_enabled(self, db_config: Optional[Dict[str, str]]) -> bool:
+        return bool(
+            db_config
+            and self._db_type == "postgres"
+            and db_config.get("tls", "").lower() == "true"
+        )
+
     def get_status(self):
         """Intended to be called by collect-unit-status."""
         try:
@@ -256,6 +263,9 @@ class GrafanaConfig:
             "password": db_config.get("password", ""),
             "url": db_url,
         }
+        # A TLS-enabled PostgreSQL rejects plaintext connections (hostssl-only pg_hba)
+        if self._db_tls_enabled(db_config):
+            config_ini["database"]["ssl_mode"] = "require"
 
         # This is still silly
         data = StringIO()
