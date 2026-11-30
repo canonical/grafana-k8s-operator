@@ -23,6 +23,7 @@ GRAFANA_CRT_PATH = "/etc/grafana/grafana.crt"
 GRAFANA_KEY_PATH = "/etc/grafana/grafana.key"
 CA_CERT_PATH = "/usr/local/share/ca-certificates/cos-ca.crt"
 TRUSTED_CA_CERT_PATH = "/usr/local/share/ca-certificates/trusted-ca-cert.crt"
+DB_CA_CERT_PATH = "/etc/grafana/database-ca.crt"
 PROFILING_PORT = 8080
 WORKLOAD_PORT = 3000
 METRICS_PATH = "/metrics"

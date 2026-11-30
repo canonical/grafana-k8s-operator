@@ -20,7 +20,7 @@ from ops.testing import (Relation,
                         State)
 
 import src.grafana_client as grafana_client
-from src.constants import CONFIG_PATH, DATASOURCES_PATH, PROVISIONING_PATH
+from src.constants import CONFIG_PATH, DATASOURCES_PATH, DB_CA_CERT_PATH, PROVISIONING_PATH
 
 MINIMAL_DATASOURCES_CONFIG = {
     "apiVersion": 1,
@@ -70,6 +70,8 @@ DB_CONFIG = {
     "secret-user": DB_SECRET.id,
     "endpoints": "someaddress:5432",
 }
+
+DB_TLS_CA = "-----BEGIN CERTIFICATE-----\nMIIBdatabaseCA\n-----END CERTIFICATE-----\n"
 
 DATABASE_CONFIG_INI = """[database]
 type = postgres
@@ -151,14 +153,19 @@ def test_config_is_updated_with_database_relation(ctx, base_state, peer_relation
 
 
 @mark.parametrize(
-    "tls_content, expected_tls_ini",
+    "tls_content, expected_tls_ini, expected_ca",
     (
-        ({"tls": "True"}, "ssl_mode = require\n"),
-        ({"tls": "False"}, ""),
+        ({"tls": "True"}, "ssl_mode = require\n", None),
+        (
+            {"tls": "True", "tls-ca": DB_TLS_CA},
+            f"ssl_mode = verify-ca\nca_cert_path = {DB_CA_CERT_PATH}\n",
+            DB_TLS_CA,
+        ),
+        ({"tls": "False", "tls-ca": DB_TLS_CA}, "", None),
     ),
 )
 def test_config_is_updated_with_tls_database_relation(
-    ctx, base_state, peer_relation, tls_content, expected_tls_ini
+    ctx, base_state, peer_relation, tls_content, expected_tls_ini, expected_ca
 ):
     # GIVEN a database relation that also publishes TLS info
     tls_secret = Secret(tls_content)
@@ -182,6 +189,48 @@ def test_config_is_updated_with_tls_database_relation(
         # THEN the database section sets the SSL mode matching the published TLS info
         expected_ini = DATABASE_CONFIG_INI.format(model.uuid, model.uuid)[:-1] + expected_tls_ini + "\n"
         assert container.pull(CONFIG_PATH).read() == expected_ini
+        # AND the database CA is pushed only when it is used
+        if expected_ca:
+            assert container.pull(DB_CA_CERT_PATH).read() == expected_ca
+        else:
+            assert not container.exists(DB_CA_CERT_PATH)
+
+
+def test_upgrade_refreshes_stored_database_info(ctx, base_state):
+    # GIVEN database info stored by a previous charm revision, without the TLS fields
+    tls_secret = Secret({"tls": "True", "tls-ca": DB_TLS_CA})
+    database_rel = Relation(
+        "pgsql",
+        remote_app_name="pgsql",
+        remote_app_data={**DB_CONFIG, "secret-tls": tls_secret.id},
+    )
+    model = Model("somemodel")
+    stored_db_info = {
+        "type": "postgres",
+        "host": "someaddress:5432",
+        "name": f"{model.uuid}-grafana-k8s",
+        "user": "relation_id_01",
+        "password": "password",
+    }
+    peer_relation = PeerRelation("grafana", local_app_data={"database": json.dumps(stored_db_info)})
+    state = replace(
+        base_state,
+        model=model,
+        relations={database_rel, peer_relation},
+        secrets={DB_SECRET, tls_secret},
+    )
+
+    # WHEN the charm is upgraded
+    with ctx(ctx.on.upgrade_charm(), state) as mgr:
+        out = mgr.run()
+        config = mgr.charm.unit.get_container("grafana").pull(CONFIG_PATH).read()
+
+    # THEN the stored database info includes the TLS fields
+    db_info = json.loads(out.get_relation(peer_relation.id).local_app_data["database"])
+    assert db_info["tls"] == "True"
+    assert db_info["tls-ca"] == DB_TLS_CA
+    # AND grafana is configured to verify the database certificate
+    assert "ssl_mode = verify-ca" in config
 
 
 def test_upgrade_with_database_not_created_yet(ctx, base_state, peer_relation):
