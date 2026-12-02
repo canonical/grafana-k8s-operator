@@ -512,6 +512,32 @@ class TestAppLevelSourceConsumer(unittest.TestCase):
             self.harness.charm.grafana_consumer.sources_to_delete,
         )
 
+    def test_unit_to_app_migration_deletes_all_units_when_relation_is_briefly_empty(self):
+        # Every unit clears its host before the app host appears, so for a moment the relation
+        # has no datasource at all. The last unit to clear must still be scheduled for deletion.
+        rel_id = self.harness.add_relation("grafana-source", "prometheus")
+        self.harness.update_relation_data(
+            rel_id, "prometheus", {"grafana_source_data": json.dumps(SOURCE_DATA)}
+        )
+        for i in range(3):
+            self.harness.add_relation_unit(rel_id, f"prometheus/{i}")
+            self.harness.update_relation_data(
+                rel_id, f"prometheus/{i}", {"grafana_source_host": f"1.2.3.{i}:9090"}
+            )
+
+        for i in range(3):
+            self.harness.update_relation_data(rel_id, f"prometheus/{i}", {"grafana_source_host": ""})
+        self.harness.update_relation_data(
+            rel_id,
+            "prometheus",
+            {"grafana_source_app_host": "http://prometheus.test-model.svc.cluster.local:9090"},
+        )
+
+        self.assertEqual(
+            sorted(self.harness.charm.grafana_consumer.sources_to_delete),
+            sorted(f"{generate_source_name(SOURCE_DATA)}_{i}" for i in range(3)),
+        )
+
     def test_app_uid_stable_across_leader_reelection(self):
         # (f) the app-level UID does not depend on any unit, so re-running reconcile
         # (as happens on/after a leader re-election) leaves the UID unchanged.
