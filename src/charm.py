@@ -39,6 +39,7 @@ from ops import (
 from ops.charm import (
     ActionEvent,
     CharmBase,
+    SecretChangedEvent,
 )
 from ops.model import Port
 from secret_storage import SecretStorage
@@ -258,6 +259,9 @@ class GrafanaCharm(CharmBase):
             self.framework.observe(self._db.on.endpoints_changed, self._on_database_changed)
             # Refresh the stored connection info (e.g. new fields) on charm upgrades
             self.framework.observe(self.on.upgrade_charm, self._on_database_changed)
+            # data_interfaces emits nothing on the requirer side when the content of a relation
+            # secret changes (TLS toggled, CA rotated, password changed), so watch the secrets.
+            self.framework.observe(self.on.secret_changed, self._on_database_secret_changed)
         self.framework.observe(
             self.grafana_auth_requirer.on.auth_conf_available,  # pyright: ignore
             self._on_grafana_auth_conf_available,
@@ -559,6 +563,12 @@ class GrafanaCharm(CharmBase):
         # add the new database relation data to the datastore
         self.peers.set_app_data("database", db_info)
         self._grafana_service.reconcile()
+
+    def _on_database_secret_changed(self, event: SecretChangedEvent) -> None:
+        """Refreshes the database connection information when a database relation secret changes."""
+        # data_interfaces labels the secrets it fetches "<relation_name>.<relation_id>.<group>.secret"
+        if (event.secret.label or "").startswith(f"{PGSQL_RELATION}."):
+            self._on_database_changed(event)
 
     def _on_database_broken(self, _: RelationBrokenEvent) -> None:
         """Removes database connection info from datastore.
