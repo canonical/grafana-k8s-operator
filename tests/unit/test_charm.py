@@ -245,6 +245,49 @@ def test_upgrade_with_database_not_created_yet(ctx, base_state, peer_relation):
     assert "database" not in out.get_relation(peer_relation.id).local_app_data
 
 
+def test_database_ca_is_removed_when_no_longer_used(ctx, base_state):
+    # GIVEN a database relation with TLS enabled and a CA, already configured in grafana
+    tls_secret = Secret({"tls": "True", "tls-ca": DB_TLS_CA})
+    database_rel = Relation(
+        "pgsql",
+        remote_app_name="pgsql",
+        remote_app_data={**DB_CONFIG, "secret-tls": tls_secret.id},
+    )
+    model = Model("somemodel")
+    stored_db_info = {
+        "type": "postgres",
+        "host": "someaddress:5432",
+        "name": f"{model.uuid}-grafana-k8s",
+        "user": "relation_id_01",
+        "password": "password",
+        "tls": "True",
+        "tls-ca": DB_TLS_CA,
+    }
+    peer_relation = PeerRelation("grafana", local_app_data={"database": json.dumps(stored_db_info)})
+    state = replace(
+        base_state,
+        model=model,
+        relations={database_rel, peer_relation},
+        secrets={DB_SECRET, tls_secret},
+    )
+
+    # WHEN the relation is removed
+    with ctx(ctx.on.relation_broken(database_rel), state) as mgr:
+        container = mgr.charm.unit.get_container("grafana")
+        container.push(DB_CA_CERT_PATH, DB_TLS_CA, make_dirs=True)
+        tls_config_ini = (
+            DATABASE_CONFIG_INI.format(model.uuid, model.uuid)[:-1]
+            + f"ssl_mode = verify-ca\nca_cert_path = {DB_CA_CERT_PATH}\n\n"
+        )
+        container.push(CONFIG_PATH, tls_config_ini, make_dirs=True)
+        mgr.run()
+
+        # THEN the database CA is gone
+        assert not container.exists(DB_CA_CERT_PATH)
+        # AND grafana no longer uses SSL to reach the database
+        assert "ssl_mode" not in container.pull(CONFIG_PATH).read()
+
+
 def test_dashboard_path_is_initialized(ctx, base_state, peer_relation):
     # GIVEN grafana source and metrics relations
     grafana_source_rel = Relation("grafana-source", remote_app_name="prometheus")
