@@ -27,11 +27,18 @@ from urllib.parse import urlparse
 
 from cosl import JujuTopology
 from cosl.reconciler import all_events, observe_events
-from ops import ActiveStatus, BlockedStatus, CollectStatusEvent, RelationBrokenEvent, StatusBase, main
+from ops import (
+    ActiveStatus,
+    BlockedStatus,
+    CollectStatusEvent,
+    EventBase,
+    RelationBrokenEvent,
+    StatusBase,
+    main,
+)
 from ops.charm import (
     ActionEvent,
     CharmBase,
-    RelationChangedEvent,
 )
 from ops.model import Port
 from secret_storage import SecretStorage
@@ -524,12 +531,8 @@ class GrafanaCharm(CharmBase):
         e.add_status(self._grafana_config.get_status())
 
 
-    def _on_database_changed(self, event: RelationChangedEvent) -> None:
-        """Sets configuration information for database connection.
-
-        Args:
-            event: A :class:`RelationChangedEvent` from a `database` source
-        """
+    def _on_database_changed(self, _: EventBase) -> None:
+        """Sets configuration information for database connection."""
         if not self.unit.is_leader():
             return
 
