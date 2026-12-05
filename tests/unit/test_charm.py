@@ -245,14 +245,56 @@ def test_upgrade_with_database_not_created_yet(ctx, base_state, peer_relation):
     assert "database" not in out.get_relation(peer_relation.id).local_app_data
 
 
-def test_database_ca_is_removed_when_no_longer_used(ctx, base_state):
-    # GIVEN a database relation with TLS enabled and a CA, already configured in grafana
-    tls_secret = Secret({"tls": "True", "tls-ca": DB_TLS_CA})
-    database_rel = Relation(
-        "pgsql",
-        remote_app_name="pgsql",
-        remote_app_data={**DB_CONFIG, "secret-tls": tls_secret.id},
+def test_database_secret_update_refreshes_stored_database_info(ctx, base_state):
+    # GIVEN a database relation whose TLS secret got enabled after grafana stored the connection info
+    database_rel = Relation("pgsql", remote_app_name="pgsql")
+    tls_secret = Secret(
+        tracked_content={"tls": "False"},
+        latest_content={"tls": "True", "tls-ca": DB_TLS_CA},
+        label=f"pgsql.{database_rel.id}.tls.secret",
     )
+    database_rel = replace(database_rel, remote_app_data={**DB_CONFIG, "secret-tls": tls_secret.id})
+    model = Model("somemodel")
+    stored_db_info = {
+        "type": "postgres",
+        "host": "someaddress:5432",
+        "name": f"{model.uuid}-grafana-k8s",
+        "user": "relation_id_01",
+        "password": "password",
+        "tls": "False",
+        "tls-ca": "",
+    }
+    peer_relation = PeerRelation("grafana", local_app_data={"database": json.dumps(stored_db_info)})
+    state = replace(
+        base_state,
+        model=model,
+        relations={database_rel, peer_relation},
+        secrets={DB_SECRET, tls_secret},
+    )
+
+    # WHEN the secret change is notified
+    with ctx(ctx.on.secret_changed(tls_secret), state) as mgr:
+        out = mgr.run()
+        config = mgr.charm.unit.get_container("grafana").pull(CONFIG_PATH).read()
+
+    # THEN the stored database info is refreshed from the secret
+    db_info = json.loads(out.get_relation(peer_relation.id).local_app_data["database"])
+    assert db_info["tls"] == "True"
+    assert db_info["tls-ca"] == DB_TLS_CA
+    # AND grafana is configured to verify the database certificate
+    assert "ssl_mode = verify-ca" in config
+
+
+@mark.parametrize("event", ("relation_broken", "tls_disabled"))
+def test_database_ca_is_removed_when_no_longer_used(ctx, base_state, event):
+    # GIVEN a database relation with TLS enabled and a CA, already configured in grafana
+    database_rel = Relation("pgsql", remote_app_name="pgsql")
+    tls_secret = Secret(
+        tracked_content={"tls": "True", "tls-ca": DB_TLS_CA},
+        latest_content={"tls": "False"},
+        label=f"pgsql.{database_rel.id}.tls.secret",
+    )
+    database_rel = replace(database_rel, remote_app_data={**DB_CONFIG, "secret-tls": tls_secret.id})
     model = Model("somemodel")
     stored_db_info = {
         "type": "postgres",
@@ -271,8 +313,13 @@ def test_database_ca_is_removed_when_no_longer_used(ctx, base_state):
         secrets={DB_SECRET, tls_secret},
     )
 
-    # WHEN the relation is removed
-    with ctx(ctx.on.relation_broken(database_rel), state) as mgr:
+    # WHEN the relation is removed, or the database disables TLS
+    trigger = (
+        ctx.on.relation_broken(database_rel)
+        if event == "relation_broken"
+        else ctx.on.secret_changed(tls_secret)
+    )
+    with ctx(trigger, state) as mgr:
         container = mgr.charm.unit.get_container("grafana")
         container.push(DB_CA_CERT_PATH, DB_TLS_CA, make_dirs=True)
         tls_config_ini = (
@@ -286,6 +333,24 @@ def test_database_ca_is_removed_when_no_longer_used(ctx, base_state):
         assert not container.exists(DB_CA_CERT_PATH)
         # AND grafana no longer uses SSL to reach the database
         assert "ssl_mode" not in container.pull(CONFIG_PATH).read()
+
+
+def test_unrelated_secret_change_keeps_stored_database_info(ctx, base_state):
+    # GIVEN a database relation and some secret not related to it
+    database_rel = Relation("pgsql", remote_app_name="pgsql", remote_app_data=DB_CONFIG)
+    other_secret = Secret({"foo": "bar"}, label="some-other-secret")
+    peer_relation = PeerRelation("grafana")
+    state = replace(
+        base_state,
+        relations={database_rel, peer_relation},
+        secrets={DB_SECRET, other_secret},
+    )
+
+    # WHEN that other secret changes
+    out = ctx.run(ctx.on.secret_changed(other_secret), state)
+
+    # THEN the database info is not (re)stored
+    assert "database" not in out.get_relation(peer_relation.id).local_app_data
 
 
 def test_dashboard_path_is_initialized(ctx, base_state, peer_relation):
