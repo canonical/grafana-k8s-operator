@@ -177,7 +177,7 @@ async def base_infra(ops_test, grafana_charm):
 async def _ensure_ca(ops_test):
     if CA not in ops_test.model.applications:
         await ops_test.model.deploy(
-            "self-signed-certificates", application_name=CA, channel="latest/stable"
+            "self-signed-certificates", application_name=CA, channel="1/stable"
         )
         await ops_test.model.wait_for_idle(apps=[CA], status="active", timeout=600)
 
