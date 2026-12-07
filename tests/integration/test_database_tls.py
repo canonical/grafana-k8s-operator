@@ -10,19 +10,16 @@ so a healthy Grafana database connection proves the connection is encrypted.
 
 import asyncio
 import configparser
-import logging
 
 import pytest
 from helpers import check_grafana_is_ready, oci_image
 
-logger = logging.getLogger(__name__)
+from src.constants import CONFIG_PATH, DB_CA_CERT_PATH
 
 GRAFANA = "grafana"
 POSTGRESQL = "postgresql"
 CA = "ca"
 UNITS = 2
-CONFIG_PATH = "/etc/grafana/grafana-config.ini"
-DB_CA_CERT_PATH = "/etc/grafana/database-ca.crt"
 
 grafana_resources = {
     "grafana-image": oci_image("./charmcraft.yaml", "grafana-image"),

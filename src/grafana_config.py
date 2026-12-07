@@ -5,7 +5,7 @@
 import configparser
 import logging
 from io import StringIO
-from typing import Any, Callable, Dict, Optional, cast
+from typing import Any, Callable, Dict, Optional
 
 import yaml
 from charms.hydra.v0.oauth import OauthProviderConfig
@@ -84,20 +84,16 @@ class GrafanaConfig:
 
         return " || ".join(role_paths)
 
-    def _db_tls_enabled(self, db_config: Optional[Dict[str, str]]) -> bool:
-        return bool(
-            db_config
-            and self._db_type == "postgres"
-            and db_config.get("tls", "").lower() == "true"
-        )
+    def _db_tls_enabled(self, db_config: Dict[str, str]) -> bool:
+        return self._db_type == "postgres" and db_config.get("tls", "").lower() == "true"
 
     @property
     def db_tls_ca(self) -> Optional[str]:
         """CA of the database server, when it has TLS enabled and published one."""
         db_config = self._db_config()
-        if not self._db_tls_enabled(db_config):
-            return None
-        return cast(Dict[str, str], db_config).get("tls-ca") or None
+        if db_config and self._db_tls_enabled(db_config):
+            return db_config.get("tls-ca") or None
+        return None
 
     def get_status(self):
         """Intended to be called by collect-unit-status."""
@@ -273,7 +269,7 @@ class GrafanaConfig:
         }
         # A TLS-enabled PostgreSQL rejects plaintext connections (hostssl-only pg_hba)
         if self._db_tls_enabled(db_config):
-            if self.db_tls_ca:
+            if db_config.get("tls-ca"):
                 config_ini["database"]["ssl_mode"] = "verify-ca"
                 config_ini["database"]["ca_cert_path"] = DB_CA_CERT_PATH
             else:

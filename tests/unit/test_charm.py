@@ -233,19 +233,28 @@ def test_upgrade_refreshes_stored_database_info(ctx, base_state):
     assert "ssl_mode = verify-ca" in config
 
 
-def test_upgrade_with_database_not_created_yet(ctx, base_state, peer_relation):
-    # GIVEN a database relation on which the database has not been provided yet
+def test_upgrade_preserves_stored_database_info_when_relation_data_is_incomplete(ctx, base_state):
+    # GIVEN stored connection info but no credentials available on the relation
     database_rel = Relation("pgsql", remote_app_name="pgsql")
+    stored_db_info = json.dumps({
+        "type": "postgres",
+        "host": DB_CONFIG["endpoints"],
+        "name": DB_CONFIG["database"],
+        "user": "relation_id_01",
+        "password": "password",
+    })
+    peer_relation = PeerRelation("grafana", local_app_data={"database": stored_db_info})
     state = replace(base_state, relations={database_rel, peer_relation})
 
     # WHEN the charm is upgraded
     out = ctx.run(ctx.on.upgrade_charm(), state)
 
-    # THEN no database info is stored
-    assert "database" not in out.get_relation(peer_relation.id).local_app_data
+    # THEN the stored connection info is unchanged
+    assert out.get_relation(peer_relation.id).local_app_data["database"] == stored_db_info
 
 
-def test_database_secret_update_refreshes_stored_database_info(ctx, base_state):
+@mark.parametrize("event", ("secret_changed", "leader_elected"))
+def test_database_tls_refreshes_on_secret_change_or_leader_election(ctx, base_state, event):
     # GIVEN a database relation whose TLS secret got enabled after grafana stored the connection info
     database_rel = Relation("pgsql", remote_app_name="pgsql")
     tls_secret = Secret(
@@ -272,8 +281,9 @@ def test_database_secret_update_refreshes_stored_database_info(ctx, base_state):
         secrets={DB_SECRET, tls_secret},
     )
 
-    # WHEN the secret change is notified
-    with ctx(ctx.on.secret_changed(tls_secret), state) as mgr:
+    # WHEN Juju notifies the leader or elects a new one without replaying the secret change
+    trigger = ctx.on.secret_changed(tls_secret) if event == "secret_changed" else ctx.on.leader_elected()
+    with ctx(trigger, state) as mgr:
         out = mgr.run()
         config = mgr.charm.unit.get_container("grafana").pull(CONFIG_PATH).read()
 

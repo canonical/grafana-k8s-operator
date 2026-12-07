@@ -257,8 +257,9 @@ class GrafanaCharm(CharmBase):
         if self._db is not None:
             self.framework.observe(self._db.on.database_created, self._on_database_changed)
             self.framework.observe(self._db.on.endpoints_changed, self._on_database_changed)
-            # Refresh the stored connection info (e.g. new fields) on charm upgrades
+            # Refresh stored connection info on upgrades and catch missed rotations on leadership changes.
             self.framework.observe(self.on.upgrade_charm, self._on_database_changed)
+            self.framework.observe(self.on.leader_elected, self._on_database_changed)
             # data_interfaces emits nothing on the requirer side when the content of a relation
             # secret changes (TLS toggled, CA rotated, password changed), so watch the secrets.
             self.framework.observe(self.on.secret_changed, self._on_database_secret_changed)
