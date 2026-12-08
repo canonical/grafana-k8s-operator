@@ -409,18 +409,18 @@ class Grafana:
     def _reconcile_db_ca(self, changes: List):
         """Push the CA of a TLS-enabled database, referenced by ca_cert_path in the config."""
         ca = self._grafana_config_generator.db_tls_ca
-        if ca:
-            current = (
-                self._container.pull(DB_CA_CERT_PATH).read()
-                if self._container.exists(DB_CA_CERT_PATH)
-                else ""
-            )
-            if current != ca:
+        exists = self._container.exists(DB_CA_CERT_PATH)
+
+        if not ca:
+            if exists:
+                self._container.remove_path(DB_CA_CERT_PATH)
                 changes.append(True)
-                self._container.push(DB_CA_CERT_PATH, ca, make_dirs=True)
-        elif self._container.exists(DB_CA_CERT_PATH):
+            return
+
+        current = self._container.pull(DB_CA_CERT_PATH).read() if exists else ""
+        if current != ca:
+            self._container.push(DB_CA_CERT_PATH, ca, make_dirs=True)
             changes.append(True)
-            self._container.remove_path(DB_CA_CERT_PATH)
 
     def _reconcile_tls_config(self, changes: List):
         for cert, cert_path in (
