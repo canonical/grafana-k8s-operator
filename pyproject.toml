@@ -46,6 +46,7 @@ dev = [
   "ops[testing]",
   "pytest-asyncio",
   "pytest-playwright",
+  "playwright>=1.61.0",  # add Ubuntu 26.04 support (microsoft/playwright#41025)
   "aiohttp!=3.11.13",  # Yanked
   "asyncstdlib",
   "sh",

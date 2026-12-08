@@ -27,11 +27,19 @@ from urllib.parse import urlparse
 
 from cosl import JujuTopology
 from cosl.reconciler import all_events, observe_events
-from ops import ActiveStatus, BlockedStatus, CollectStatusEvent, RelationBrokenEvent, StatusBase, main
+from ops import (
+    ActiveStatus,
+    BlockedStatus,
+    CollectStatusEvent,
+    EventBase,
+    RelationBrokenEvent,
+    StatusBase,
+    main,
+)
 from ops.charm import (
     ActionEvent,
     CharmBase,
-    RelationChangedEvent,
+    SecretChangedEvent,
 )
 from ops.model import Port
 from secret_storage import SecretStorage
@@ -249,6 +257,12 @@ class GrafanaCharm(CharmBase):
         if self._db is not None:
             self.framework.observe(self._db.on.database_created, self._on_database_changed)
             self.framework.observe(self._db.on.endpoints_changed, self._on_database_changed)
+            # Refresh stored connection info on upgrades and catch missed rotations on leadership changes.
+            self.framework.observe(self.on.upgrade_charm, self._on_database_changed)
+            self.framework.observe(self.on.leader_elected, self._on_database_changed)
+            # data_interfaces emits nothing on the requirer side when the content of a relation
+            # secret changes (TLS toggled, CA rotated, password changed), so watch the secrets.
+            self.framework.observe(self.on.secret_changed, self._on_database_secret_changed)
         self.framework.observe(
             self.grafana_auth_requirer.on.auth_conf_available,  # pyright: ignore
             self._on_grafana_auth_conf_available,
@@ -522,12 +536,8 @@ class GrafanaCharm(CharmBase):
         e.add_status(self._grafana_config.get_status())
 
 
-    def _on_database_changed(self, event: RelationChangedEvent) -> None:
-        """Sets configuration information for database connection.
-
-        Args:
-            event: A :class:`RelationChangedEvent` from a `database` source
-        """
+    def _on_database_changed(self, _: EventBase) -> None:
+        """Sets configuration information for database connection."""
         if not self.unit.is_leader():
             return
 
@@ -535,6 +545,9 @@ class GrafanaCharm(CharmBase):
             # fetch_relation_data() returns a dict of {relation_id: {values}}. Since there is only one db relation, we can
             # just take the 0 element
             data = list(self._db.fetch_relation_data().values())[0]
+            # On upgrade_charm, the database may not have been created yet
+            if not {"endpoints", "username", "password"} <= data.keys():
+                return
 
             db_info = {
                 "type": self._db_type,
@@ -542,6 +555,8 @@ class GrafanaCharm(CharmBase):
                 "name": self._db_name,
                 "user": data['username'],
                 "password": data['password'],
+                "tls": data.get('tls', "False"),
+                "tls-ca": data.get('tls-ca', ""),
             }
         else:
             db_info = {}
@@ -549,6 +564,12 @@ class GrafanaCharm(CharmBase):
         # add the new database relation data to the datastore
         self.peers.set_app_data("database", db_info)
         self._grafana_service.reconcile()
+
+    def _on_database_secret_changed(self, event: SecretChangedEvent) -> None:
+        """Refreshes the database connection information when a database relation secret changes."""
+        # data_interfaces labels the secrets it fetches "<relation_name>.<relation_id>.<group>.secret"
+        if (event.secret.label or "").startswith(f"{PGSQL_RELATION}."):
+            self._on_database_changed(event)
 
     def _on_database_broken(self, _: RelationBrokenEvent) -> None:
         """Removes database connection info from datastore.
