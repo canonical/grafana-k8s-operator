@@ -162,7 +162,7 @@ LIBAPI = 0
 
 # Increment this PATCH version before using `charmcraft publish-lib` or reset
 # to 0 if you are raising the major API version
-LIBPATCH = 30
+LIBPATCH = 31
 
 logger = logging.getLogger(__name__)
 
@@ -742,12 +742,14 @@ class GrafanaSourceConsumer(Object):
         removed_source = stored_sources.pop(str(rel_id), None)
         if removed_source:
             if event.unit:
-                # Remove one unit only
-                dead_unit = [s for s in removed_source if s["unit"] == event.unit.name][0]
-                self._remove_source(dead_unit["source_name"])
+                # Remove one unit only. The departing unit may not be in the stored
+                # sources, e.g. if it never advertised a grafana_source_host.
+                dead_units = [s for s in removed_source if s["unit"] == event.unit.name]
+                if dead_units:
+                    self._remove_source(dead_units[0]["source_name"])
 
                 # Re-update the list of stored sources
-                stored_sources[rel_id] = [
+                stored_sources[str(rel_id)] = [
                     dict(s) for s in removed_source if s["unit"] != event.unit.name
                 ]
             else:

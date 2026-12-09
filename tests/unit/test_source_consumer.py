@@ -5,6 +5,7 @@ import json
 import unittest
 
 import pytest
+from charms.grafana_k8s.v0.grafana_source import GrafanaSourceConsumer as GrafanaSourceConsumerV0
 from charms.grafana_k8s.v1.grafana_source import GrafanaSourceConsumer
 from ops.charm import CharmBase
 from ops.framework import StoredState
@@ -571,3 +572,56 @@ class TestAppLevelSourceConsumer(unittest.TestCase):
             self.harness.charm.grafana_consumer.sources_to_delete,
         )
 
+
+@pytest.mark.parametrize(
+    "consumer_class", [GrafanaSourceConsumerV0, GrafanaSourceConsumer], ids=["v0", "v1"]
+)
+def test_consumer_handles_departure_of_unit_without_stored_source(consumer_class):
+    """A departing unit that never advertised a grafana_source_host must not crash the consumer.
+
+    Only units that publish a grafana_source_host are stored in the peer data, e.g. an HA
+    provider which only advertises its leader unit.
+    """
+
+    class Charm(CharmBase):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.grafana_consumer = consumer_class(
+                self,
+                grafana_uid="grafana-1234",
+                grafana_base_url="http://ingress",
+                relation_name="grafana-source",
+            )
+
+        @property
+        def peers(self):
+            return self.model.get_relation("grafana")
+
+    harness = Harness(Charm, meta=open("charmcraft.yaml"))
+    try:
+        harness.set_leader(True)
+        harness.begin()
+        harness.add_relation("grafana", "grafana-k8s")
+
+        # GIVEN a provider with two units, where only one of them advertises a host
+        rel_id = harness.add_relation("grafana-source", "prometheus")
+        harness.update_relation_data(
+            rel_id, "prometheus", {"grafana_source_data": json.dumps(SOURCE_DATA)}
+        )
+        harness.add_relation_unit(rel_id, "prometheus/0")
+        harness.update_relation_data(
+            rel_id, "prometheus/0", {"grafana_source_host": "1.2.3.4:9090"}
+        )
+        harness.add_relation_unit(rel_id, "prometheus/1")
+        stored = harness.charm.grafana_consumer.get_peer_data("sources")[str(rel_id)]
+        assert [s["unit"] for s in stored] == ["prometheus/0"]
+
+        # WHEN the unit that is not in the stored sources departs
+        harness.remove_relation_unit(rel_id, "prometheus/1")
+
+        # THEN the source of the remaining unit is kept and nothing is marked for deletion
+        stored = harness.charm.grafana_consumer.get_peer_data("sources")[str(rel_id)]
+        assert [s["unit"] for s in stored] == ["prometheus/0"]
+        assert harness.charm.grafana_consumer.sources_to_delete == []
+    finally:
+        harness.cleanup()
