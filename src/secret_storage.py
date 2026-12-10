@@ -47,8 +47,10 @@ class SecretStorage(ops.Object):
         except ops.SecretNotFoundError:
             logger.info(f"{secret_label} secret does not exist yet")
         except ops.ModelError:
-            logger.exception(f"error retrieving {secret_label} secret")
-        except:
+            # Any other error (e.g. a transient API failure) doesn't mean the secret is
+            # missing: re-raise so the hook fails and is retried, instead of creating a
+            # duplicate secret with the same label.
+            logger.error(f"error retrieving {secret_label} secret")
             raise
 
         # if we're leader and have already generated the secret in a previous run,

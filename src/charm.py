@@ -41,7 +41,7 @@ from ops.charm import (
     CharmBase,
     SecretChangedEvent,
 )
-from ops.model import Port
+from ops.model import ModelError, Port
 from secret_storage import SecretStorage
 from secrets_helper import SecretGetter
 
@@ -383,7 +383,9 @@ class GrafanaCharm(CharmBase):
             enable_auto_assign_org=bool(self.model.config["enable_auto_assign_org"]),
             enable_profiling=bool(self.model.relations.get("profiling-endpoint")),
             tracing_resource_attributes=tracing_resource_attrs,
-            admin_password = self.admin_password,
+            # only the leader passes the admin credentials to the workload (see Grafana._layer),
+            # so followers don't need to fetch the secret here.
+            admin_password = self.admin_password if self.unit.is_leader() else None,
             admin_user = str(self.model.config["admin_user"]),
         )
 
@@ -597,10 +599,15 @@ class GrafanaCharm(CharmBase):
         perhaps_changed_by_admin = ("Admin password may have been changed by an administrator. "
                                     "To be sure, run this action on the leader unit.")
         changed_by_admin = "Admin password has been changed by an administrator."
+        secret_unavailable = ("Failed to retrieve the admin password secret: "
+                              "see the unit logs and try again later.")
 
     def _on_get_admin_password(self, event: ActionEvent):
         """Returns the grafana url and password for the admin user as an action response."""
-        admin_password = self.admin_password
+        try:
+            admin_password = self.admin_password
+        except ModelError:
+            return event.fail(self.GetAdminPWDFailures.secret_unavailable)
 
         if not self.unit.is_leader() and admin_password is None:
             return event.fail(self.GetAdminPWDFailures.waiting_for_leader)
