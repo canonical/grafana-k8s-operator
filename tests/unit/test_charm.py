@@ -5,10 +5,12 @@ from dataclasses import replace
 import json
 from unittest.mock import patch
 
+import ops
 from ops import ActiveStatus, BlockedStatus
-from pytest import mark
+from pytest import mark, raises
 import yaml
-from ops.testing import (Relation,
+from ops.testing import (ActionFailed,
+                        Relation,
                         Context,
                         Model,
                         Network,
@@ -19,6 +21,7 @@ from ops.testing import (Relation,
                         Secret,
                         State)
 
+from charm import GrafanaCharm
 import src.grafana_client as grafana_client
 from src.constants import CONFIG_PATH, DATASOURCES_PATH, DB_CA_CERT_PATH, PROVISIONING_PATH
 
@@ -534,3 +537,52 @@ def test_active_status_without_invalid_dashboards(ctx: Context, base_state, peer
         mgr.run()
         # THEN the unit is active (no invalid dashboards)
         assert mgr.charm.unit.status == ActiveStatus()
+
+
+def _admin_password_secret_get_fails():
+    """Make the admin-password secret lookup fail with a non-NotFound error."""
+    original = ops.model.Model.get_secret
+
+    def get_secret(self, *, id=None, label=None):
+        if label == "admin-password":
+            raise ops.ModelError("ERROR net/http: TLS handshake timeout")
+        return original(self, id=id, label=label)
+
+    return patch.object(ops.model.Model, "get_secret", get_secret)
+
+
+def test_leader_does_not_create_secret_on_transient_secret_error(ctx, base_state):
+    # GIVEN a leader unit whose admin-password secret lookup fails with a transient error
+    with _admin_password_secret_get_fails():
+        with patch.object(ops.model.Application, "add_secret") as add_secret:
+            # WHEN any hook runs
+            # THEN the hook errors out, so that juju retries it
+            with raises(Exception) as exc_info:
+                ctx.run(ctx.on.update_status(), base_state)
+
+    assert isinstance(exc_info.value.__cause__, ops.ModelError)
+    assert "TLS handshake timeout" in str(exc_info.value.__cause__)
+    # AND no new admin-password secret is created
+    add_secret.assert_not_called()
+
+
+def test_follower_ignores_transient_secret_error(ctx, base_state):
+    # GIVEN a follower unit whose admin-password secret lookup fails with a transient error
+    state = replace(base_state, leader=False)
+    with _admin_password_secret_get_fails():
+        # WHEN any hook runs
+        # THEN the hook succeeds, because followers don't need the admin password
+        ctx.run(ctx.on.update_status(), state)
+
+
+@mark.parametrize("leader", (True, False))
+def test_get_admin_password_action_fails_on_secret_error(ctx, base_state, leader):
+    # GIVEN a unit whose admin-password secret lookup fails with a transient error
+    state = replace(base_state, leader=leader)
+    with _admin_password_secret_get_fails():
+        # WHEN the get-admin-password action runs
+        # THEN the action fails with a clear message
+        with raises(ActionFailed) as failure:
+            ctx.run(ctx.on.action("get-admin-password"), state)
+
+    assert failure.value.message == GrafanaCharm.GetAdminPWDFailures.secret_unavailable
