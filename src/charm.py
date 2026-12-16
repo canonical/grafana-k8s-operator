@@ -228,6 +228,7 @@ class GrafanaCharm(CharmBase):
                                             editor_roles=cast(str, self.config.get("editor_roles")),
                                             db_config=lambda: self._db_config,
                                             db_type=self._db_type,
+                                            db_conn_max_lifetime_seconds=max(0, cast(int, self.config["database_conn_max_lifetime"])),
                                             enable_reporting = bool(self.config["reporting_enabled"]),
                                             enable_external_db=self._enable_external_db,
                                             tracing_endpoint=self._workload_tracing_endpoint,
