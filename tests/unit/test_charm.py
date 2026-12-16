@@ -2,6 +2,7 @@
 # See LICENSE file for licensing details.
 
 from dataclasses import replace
+import configparser
 import json
 from unittest.mock import patch
 
@@ -80,6 +81,7 @@ name = {}-grafana-k8s
 user = relation_id_01
 password = password
 url = postgres://relation_id_01:password@someaddress:5432/{}-grafana-k8s
+conn_max_lifetime = 60
 
 """
 
@@ -150,6 +152,40 @@ def test_config_is_updated_with_database_relation(ctx, base_state, peer_relation
         config = charm.unit.get_container("grafana").pull(CONFIG_PATH)
         # THEN we get grafana-config.ini updated with config
         assert config.read() == DATABASE_CONFIG_INI.format(model.uuid, model.uuid)
+
+
+@mark.parametrize("value, expected", [(60, 60), (10, 10), (0, 0), (-10, 0)])
+def test_database_conn_max_lifetime_is_rendered(ctx, base_state, peer_relation, value, expected):
+    """External database configuration renders the clamped connection lifetime."""
+    database_rel = Relation("pgsql", remote_app_name="pgsql", remote_app_data=DB_CONFIG)
+    state = replace(
+        base_state,
+        relations={database_rel, peer_relation},
+        secrets={DB_SECRET},
+    )
+    with ctx(ctx.on.relation_changed(database_rel), state) as mgr:
+        state = mgr.run()
+
+    state = replace(state, config={"database_conn_max_lifetime": value})
+    with ctx(ctx.on.config_changed(), state) as mgr:
+        mgr.run()
+        config = configparser.ConfigParser(interpolation=None)
+        config.read_string(mgr.charm.unit.get_container("grafana").pull(CONFIG_PATH).read())
+        assert config["database"]["conn_max_lifetime"] == str(expected)
+
+
+def test_database_conn_max_lifetime_does_not_change_sqlite(ctx, base_state, peer_relation):
+    """SQLite configuration does not contain an external connection lifetime."""
+    state = replace(
+        base_state,
+        config={"database_conn_max_lifetime": 10},
+        relations={peer_relation},
+    )
+    with ctx(ctx.on.config_changed(), state) as mgr:
+        mgr.run()
+        config = mgr.charm.unit.get_container("grafana").pull(CONFIG_PATH).read()
+        assert "[database]\ntype = sqlite3\n" in config
+        assert "conn_max_lifetime" not in config
 
 
 @mark.parametrize(
