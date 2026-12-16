@@ -246,6 +246,14 @@ config:
         false, new users automatically cause a new organization to be created for that new user.
       type: boolean
       default: true
+    database_conn_max_lifetime:
+      description: |
+        Maximum age in seconds of an external database connection. A shorter lifetime
+        limits how long a connection affected by a PostgreSQL failover can return
+        permission errors. Set to 0 to disable the limit. Negative values are treated
+        as 0. This option does not affect SQLite.
+      type: int
+      default: 60
     datasource_query_timeout:
       description: |
         The default timeout for querying a Grafana datasource. Each datasource can
