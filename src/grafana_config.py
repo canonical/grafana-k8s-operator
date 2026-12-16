@@ -37,6 +37,7 @@ class GrafanaConfig:
                 editor_roles: Optional[str] = None,
                 db_config: Callable[[],Optional[Dict[str, str]]]  = lambda: None,
                 db_type: str = "",
+                db_conn_max_lifetime_seconds: int = 60,
                 enable_reporting: bool = True,
                 enable_external_db: bool = False,
                 tracing_endpoint: Optional[str] = None,
@@ -50,6 +51,7 @@ class GrafanaConfig:
         self._admin_roles = _csv_to_list(admin_roles)
         self._editor_roles = _csv_to_list(editor_roles)
         self._db_type = db_type
+        self._db_conn_max_lifetime_seconds = db_conn_max_lifetime_seconds
         self._enable_reporting = enable_reporting
         self._enable_external_db = enable_external_db
         self._tracing_endpoint = tracing_endpoint
@@ -266,6 +268,7 @@ class GrafanaConfig:
             "user": db_config.get("user", ""),
             "password": db_config.get("password", ""),
             "url": db_url,
+            "conn_max_lifetime": str(self._db_conn_max_lifetime_seconds),
         }
         # A TLS-enabled PostgreSQL rejects plaintext connections (hostssl-only pg_hba)
         if self._db_tls_enabled(db_config):
