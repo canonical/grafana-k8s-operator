@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 # Copyright 2021 Canonical Ltd.
 # See LICENSE file for licensing details.
+import csv
 import json
 import logging
+import os
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import requests
 import yaml
@@ -410,3 +417,152 @@ class ModelConfigChange:
         """On exit, the modified config options are reverted to their original values."""
         assert self.ops_test.model
         await self.ops_test.model.set_config(self.revert_to)
+
+
+# Org writes under load
+
+GRAFANA_PORT = 3000
+WRITE_INTERVAL_SECONDS = 1
+REQUEST_TIMEOUT_SECONDS = 5
+LOCUSTFILE = Path(__file__).parent / "locustfile_org_writes.py"
+
+
+def grafana_url(address: str) -> str:
+    """Base URL of the Grafana API of a unit."""
+    return f"http://{address}:{GRAFANA_PORT}"
+
+
+def create_org_at(base_url: str, password: str, org_name: str) -> None:
+    """Create an org, i.e. write to the Grafana database, through the Grafana unit at `base_url`."""
+    response = requests.post(
+        f"{base_url}/api/orgs",
+        json={"name": org_name},
+        auth=("admin", password),
+        timeout=REQUEST_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+
+
+def list_org_names_at(base_url: str, password: str) -> Set[str]:
+    """Names of all orgs readable through the Grafana unit at `base_url`."""
+    names: Set[str] = set()
+    page = 0  # Grafana 12 pages are 0-based
+    while True:
+        response = requests.get(
+            f"{base_url}/api/orgs",
+            params={"perpage": 100, "page": page},
+            auth=("admin", password),
+            timeout=30,
+        )
+        response.raise_for_status()
+        new_names = {org["name"] for org in response.json()} - names
+        if not new_names:
+            return names
+        names |= new_names
+        page += 1
+
+
+def is_database_ok_at(base_url: str) -> bool:
+    """Whether the Grafana unit at `base_url` reports a working database connection."""
+    response = requests.get(f"{base_url}/api/health", timeout=30)
+    return response.ok and response.json().get("database") == "ok"
+
+
+@dataclass(frozen=True)
+class WriteStats:
+    """Locust statistics of the org writes through one Grafana unit."""
+
+    attempts: int
+    failures: int
+
+
+@dataclass(frozen=True)
+class WriteLoadResult:
+    """Outcome of an `OrgWriteLoad` run."""
+
+    per_unit: Dict[str, WriteStats]  # keyed by Grafana unit URL
+    errors: List[str]  # distinct failure reasons, with their number of occurrences
+
+    @property
+    def attempts(self) -> int:
+        return sum(stats.attempts for stats in self.per_unit.values())
+
+    @property
+    def failures(self) -> int:
+        return sum(stats.failures for stats in self.per_unit.values())
+
+    @property
+    def successes(self) -> int:
+        return self.attempts - self.failures
+
+
+class OrgWriteLoad:
+    """Context manager that creates orgs through every Grafana unit with Locust.
+
+    One simulated user per unit POSTs `/api/orgs` every `WRITE_INTERVAL_SECONDS` for as long as
+    the context is open. The org names start with `org_prefix`. `result` is available on exit.
+    """
+
+    def __init__(self, unit_urls: List[str], password: str, org_prefix: str, csv_dir: Path):
+        self.unit_urls = unit_urls
+        self.password = password
+        self.org_prefix = org_prefix
+        self.csv_prefix = csv_dir / org_prefix
+        self.result: Optional[WriteLoadResult] = None
+        self._process: Optional[subprocess.Popen] = None
+
+    def __enter__(self) -> "OrgWriteLoad":
+        """Start Locust and wait until it is writing."""
+        env = {
+            **os.environ,
+            "GRAFANA_UNIT_URLS": ",".join(self.unit_urls),
+            "GRAFANA_ADMIN_PASSWORD": self.password,
+            "ORG_PREFIX": self.org_prefix,
+            "WRITE_INTERVAL_SECONDS": str(WRITE_INTERVAL_SECONDS),
+            "REQUEST_TIMEOUT_SECONDS": str(REQUEST_TIMEOUT_SECONDS),
+        }
+        users = str(len(self.unit_urls))
+        self._process = subprocess.Popen(
+            [sys.executable, "-m", "locust", "-f", str(LOCUSTFILE)]
+            + ["--headless", "--users", users, "--spawn-rate", users]
+            + ["--csv", str(self.csv_prefix), "--exit-code-on-error", "0"],
+            env=env,
+        )
+        # Locust creates the stats file once the users are running.
+        stats_file = Path(f"{self.csv_prefix}_stats.csv")
+        deadline = time.monotonic() + 120
+        while not stats_file.exists():
+            if self._process.poll() is not None or time.monotonic() > deadline:
+                self._stop()
+                raise RuntimeError("Locust did not start")
+            time.sleep(1)
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        """Stop Locust and collect its statistics."""
+        self._stop()
+        if exc_type is None:
+            self.result = self._read_result()
+
+    def _stop(self) -> None:
+        """Stop Locust gracefully, so that it writes its final statistics."""
+        assert self._process
+        if self._process.poll() is None:
+            self._process.send_signal(signal.SIGINT)
+        try:
+            self._process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            self._process.kill()
+            raise
+
+    def _read_result(self) -> WriteLoadResult:
+        per_unit = {}
+        with open(f"{self.csv_prefix}_stats.csv", newline="") as f:
+            for row in csv.DictReader(f):
+                if row["Name"] in self.unit_urls:
+                    per_unit[row["Name"]] = WriteStats(
+                        attempts=int(row["Request Count"]), failures=int(row["Failure Count"])
+                    )
+        with open(f"{self.csv_prefix}_failures.csv", newline="") as f:
+            errors = [f"{row['Error']} (x{row['Occurrences']})" for row in csv.DictReader(f)]
+        return WriteLoadResult(per_unit=per_unit, errors=errors)
