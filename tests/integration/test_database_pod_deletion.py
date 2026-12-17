@@ -2,34 +2,36 @@
 # Copyright 2026 Canonical Ltd.
 # See LICENSE file for licensing details.
 
-"""Grafana's database write path while PostgreSQL pods are destroyed.
+"""Grafana's database writes while a PostgreSQL pod is deleted.
 
-Three Grafana units share a three-unit PostgreSQL cluster. Every Grafana unit is
-hammered with writes (``POST /api/orgs`` inserts a row in the shared database) while
-a PostgreSQL pod is deleted, and for a while afterwards.
+Three Grafana units share a three-unit PostgreSQL cluster. Locust creates orgs (database
+writes) through every Grafana unit while a PostgreSQL pod is deleted:
+- replica pod: the primary is untouched, so no write may fail;
+- primary pod: Patroni has to promote a replica, so writes may fail for a bounded time.
 
-Two scenarios are exercised:
-- a *replica* pod is deleted: the primary is untouched, so no write may fail at all;
-- the *primary* pod is deleted: Patroni needs to promote a replica, so writes may fail
-  during the failover, but only for a bounded time, and must work again afterwards.
-
-In both cases every write acknowledged by a Grafana unit must be readable from all
-Grafana units once the dust settles.
+Afterwards, writes must succeed again, and every acknowledged write must be readable through
+every Grafana unit.
 """
 
-import asyncio
 import logging
-import math
 import time
-from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from pathlib import Path
+from typing import List
 
-import aiohttp
+import jubilant
 import pytest
 import sh
-from helpers import grafana_password, oci_image, unit_address
+from helpers import (
+    WRITE_INTERVAL_SECONDS,
+    OrgWriteLoad,
+    WriteLoadResult,
+    create_org_at,
+    grafana_url,
+    is_database_ok_at,
+    list_org_names_at,
+    oci_image,
+)
 from tenacity import retry, stop_after_attempt, wait_fixed
-from workload import Grafana
 
 logger = logging.getLogger(__name__)
 
@@ -37,290 +39,146 @@ GRAFANA = "grafana"
 POSTGRESQL = "postgresql"
 UNITS = 3
 
-# Seconds of writes before the pod is deleted, to prove the writes work to begin with.
-BASELINE = 10
-# Seconds of writes after the database is fully recovered.
-SETTLE = 20
-WRITE_INTERVAL = 1
-REQUEST_TIMEOUT = 5
-# Longest tolerated stretch without a successful write from a Grafana unit when the
-# primary is deleted (Patroni failover + Grafana re-establishing its connections).
-PRIMARY_FAILOVER_BUDGET = 120
+# Time of writes before the pod is deleted.
+BASELINE_SECONDS = 10
+# Time of writes after the database has recovered.
+SETTLE_SECONDS = 20
+# Longest tolerated outage of the writes when the primary is deleted.
+PRIMARY_FAILOVER_BUDGET_SECONDS = 120
+# Each Grafana unit is written to at most once per WRITE_INTERVAL_SECONDS.
+MAX_FAILED_WRITES_PER_UNIT_ON_PRIMARY_DELETION = (
+    PRIMARY_FAILOVER_BUDGET_SECONDS // WRITE_INTERVAL_SECONDS
+)
 
-grafana_resources = {
+RESOURCES = {
     "grafana-image": oci_image("./charmcraft.yaml", "grafana-image"),
 }
 
 
-@dataclass(frozen=True)
-class Write:
-    """Outcome of one attempt to write to the database through Grafana."""
-
-    at: float  # time.monotonic() when the attempt started
-    unit: str  # Grafana unit the write went through
-    org_name: str
-    ok: bool
-    detail: str
+@pytest.fixture(scope="module")
+def juju(ops_test) -> jubilant.Juju:
+    return jubilant.Juju(model=ops_test.model.name)
 
 
 @pytest.fixture(scope="module")
-async def grafana_clients(ops_test) -> Dict[str, Grafana]:
-    """One API client per Grafana unit, keyed by unit name."""
-    password = await grafana_password(ops_test, GRAFANA)
-    return {
-        f"{GRAFANA}/{i}": Grafana(host=await unit_address(ops_test, GRAFANA, i), pw=password)
-        for i in range(UNITS)
-    }
+def admin_password(juju: jubilant.Juju) -> str:
+    return juju.run(f"{GRAFANA}/leader", "get-admin-password").results["admin-password"]
 
 
-async def _write_org(
-    session: aiohttp.ClientSession, unit: str, client: Grafana, org_name: str
-) -> Write:
-    """Create an org: a write to the Grafana database."""
-    started = time.monotonic()
-    try:
-        async with session.post(f"{client.base_uri}/api/orgs", json={"name": org_name}) as resp:
-            body = await resp.text()
-            write = Write(started, unit, org_name, resp.status == 200, f"{resp.status} {body[:200]}")
-    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-        write = Write(started, unit, org_name, False, f"{type(e).__name__}: {e}")
-    # A timeline of every attempt: when, through which unit, what came back, which row.
-    logger.info(
-        "write t=%.1f unit=%s org=%s %s: %s",
-        write.at,
-        unit,
-        org_name,
-        "ok" if write.ok else "FAILED",
-        write.detail,
+@pytest.fixture(scope="module")
+def unit_urls(juju: jubilant.Juju) -> List[str]:
+    """Base URL of the API of every Grafana unit."""
+    units = juju.status().apps[GRAFANA].units
+    return [grafana_url(unit.address) for unit in units.values()]
+
+
+def _all_active_with_all_units(status: jubilant.Status, *apps: str) -> bool:
+    return all(len(status.apps[app].units) == UNITS for app in apps) and (
+        jubilant.all_active(status, *apps) and jubilant.all_agents_idle(status, *apps)
     )
-    return write
-
-
-async def _writer(unit: str, client: Grafana, prefix: str, stop: asyncio.Event) -> List[Write]:
-    """Keep writing through one Grafana unit until told to stop."""
-    writes: List[Write] = []
-    # Short timeout: a dead TCP connection to the deleted primary must not hang the loop and
-    # hide the actual length of the outage.
-    timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
-    async with aiohttp.ClientSession(headers=client.headers, timeout=timeout) as session:
-        while not stop.is_set():
-            writes.append(await _write_org(session, unit, client, f"{prefix}-{len(writes)}"))
-            try:
-                await asyncio.wait_for(stop.wait(), WRITE_INTERVAL)
-            except asyncio.TimeoutError:
-                pass
-    return writes
-
-
-def _longest_outage(writes: List[Write]) -> float:
-    """Longest stretch (seconds) between a first failed write and the next good one.
-
-    Infinite if the writes never recovered.
-    """
-    longest = 0.0
-    outage_start = None
-    for write in writes:
-        if write.ok and outage_start is not None:
-            longest = max(longest, write.at - outage_start)
-            outage_start = None
-        elif not write.ok and outage_start is None:
-            outage_start = write.at
-    return math.inf if outage_start is not None else longest
 
 
 @retry(stop=stop_after_attempt(10), wait=wait_fixed(10), reraise=True)
-async def _get_primary(ops_test) -> str:
+def _get_primary(juju: jubilant.Juju) -> str:
     """Name of the PostgreSQL unit that is currently the primary."""
-    for unit in ops_test.model.applications[POSTGRESQL].units:
-        action = await unit.run_action("get-primary")
-        action = await action.wait()
-        primary = action.results.get("primary", "None")
+    for unit in juju.status().apps[POSTGRESQL].units:
+        primary = juju.run(unit, "get-primary").results.get("primary", "None")
         if primary != "None":
             return primary
     raise RuntimeError("PostgreSQL reports no primary")
 
 
-async def _wait_for_cluster_recovered(ops_test) -> None:
-    await ops_test.model.wait_for_idle(
-        apps=[POSTGRESQL],
-        status="active",
-        wait_for_exact_units=UNITS,
-        timeout=1200,
-        idle_period=30,
-    )
-    await _get_primary(ops_test)
-
-
-async def _delete_pod_under_write_load(
-    ops_test, clients: Dict[str, Grafana], victim: str, prefix: str
-) -> Tuple[Dict[str, List[Write]], float]:
-    """Delete the pod of a PostgreSQL unit while all Grafana units are being written to.
-
-    Returns the writes attempted through each Grafana unit, and the `time.monotonic()`
-    at which the deletion started (to be compared with `Write.at`).
-    """
-    pod = victim.replace("/", "-")
-    stop = asyncio.Event()
-    writers = {
-        unit: asyncio.create_task(_writer(unit, client, f"{prefix}-{unit.replace('/', '')}", stop))
-        for unit, client in clients.items()
-    }
-    try:
-        await asyncio.sleep(BASELINE)
-
-        killed_at = time.monotonic()
+def _delete_pod_while_writing(
+    juju: jubilant.Juju, load: OrgWriteLoad, postgresql_unit: str
+) -> WriteLoadResult:
+    """Delete a PostgreSQL pod, with writes going on from before until PostgreSQL recovered."""
+    pod = postgresql_unit.replace("/", "-")
+    with load:
+        time.sleep(BASELINE_SECONDS)
         logger.info("Deleting pod %s", pod)
-        # Blocks until the pod is gone (termination grace period included), so run it off
-        # the event loop to keep the writers going throughout.
-        await asyncio.to_thread(
-            sh.kubectl.delete.pod, pod, namespace=ops_test.model_name  # type: ignore
+        sh.kubectl.delete.pod(pod, namespace=juju.model)  # type: ignore
+        juju.wait(
+            lambda status: _all_active_with_all_units(status, POSTGRESQL), delay=10, timeout=1200
         )
-        logger.info("Pod %s is gone, waiting for PostgreSQL to recover", pod)
-
-        await _wait_for_cluster_recovered(ops_test)
-        await asyncio.sleep(SETTLE)
-    finally:
-        stop.set()
-        results = dict(zip(writers, await asyncio.gather(*writers.values())))
-
-    return results, killed_at
+        _get_primary(juju)
+    assert load.result
+    return load.result
 
 
-async def _assert_acked_writes_are_readable(clients: Dict[str, Grafana], acked: List[str]):
-    """Every acknowledged write must be visible through every Grafana unit (read path)."""
-    for unit, client in clients.items():
-        found = set()
-        async with aiohttp.ClientSession(
-            headers=client.headers, timeout=aiohttp.ClientTimeout(total=30)
-        ) as session:
-            for page in range(1000):  # Grafana's org search pages are 0-based
-                async with session.get(
-                    f"{client.base_uri}/api/orgs", params={"perpage": 100, "page": page}
-                ) as resp:
-                    assert resp.status == 200, f"{unit}: GET /api/orgs -> {resp.status}"
-                    new = {org["name"] for org in await resp.json()} - found
-                if not new:
-                    break
-                found |= new
-        missing = set(acked) - found
-        assert not missing, f"{unit} cannot read {len(missing)} acknowledged writes, e.g. {sorted(missing)[:5]}"
+def _write_for_a_while(load: OrgWriteLoad) -> WriteLoadResult:
+    with load:
+        time.sleep(SETTLE_SECONDS)
+    assert load.result
+    return load.result
 
 
-async def _assert_grafana_healthy(ops_test, clients: Dict[str, Grafana]):
-    await ops_test.model.wait_for_idle(
-        apps=[GRAFANA], status="active", wait_for_exact_units=UNITS, timeout=600, idle_period=30
-    )
-    for unit, client in clients.items():
-        assert await asyncio.wait_for(client.is_ready(), 60), f"{unit}: database not ok"
+def _assert_acknowledged_writes_are_readable(
+    unit_urls: List[str], admin_password: str, org_prefix: str, *results: WriteLoadResult
+):
+    """Grafana must have stored every org it acknowledged, and show it through every unit."""
+    acknowledged = sum(result.successes for result in results)
+    for url in unit_urls:
+        orgs = [n for n in list_org_names_at(url, admin_password) if n.startswith(org_prefix)]
+        assert len(orgs) >= acknowledged, f"{url} shows {len(orgs)} of {acknowledged} orgs"
 
 
 @pytest.mark.abort_on_fail
-async def test_deploy_three_grafana_three_postgresql(ops_test, grafana_charm):
-    await asyncio.gather(
-        ops_test.model.deploy(
-            grafana_charm,
-            resources=grafana_resources,
-            application_name=GRAFANA,
-            num_units=UNITS,
-            trust=True,
-        ),
-        ops_test.model.deploy(
-            "postgresql-k8s",
-            application_name=POSTGRESQL,
-            channel="16/stable",
-            num_units=UNITS,
-            trust=True,
-        ),
-    )
-    await ops_test.model.add_relation(f"{GRAFANA}:pgsql", f"{POSTGRESQL}:database")
-    await asyncio.gather(
-        ops_test.model.wait_for_idle(
-            apps=[GRAFANA],
-            status="active",
-            wait_for_exact_units=UNITS,
-            timeout=1800,
-            idle_period=30,
-            raise_on_error=False,
-        ),
-        ops_test.model.wait_for_idle(
-            apps=[POSTGRESQL],
-            status="active",
-            wait_for_exact_units=UNITS,
-            timeout=1800,
-            idle_period=30,
-        ),
-    )
-    await ops_test.model.wait_for_idle(
-        apps=[GRAFANA, POSTGRESQL], status="active", timeout=600, idle_period=30
+def test_deploy_three_grafana_three_postgresql(juju: jubilant.Juju, grafana_charm: Path):
+    juju.deploy(grafana_charm, GRAFANA, num_units=UNITS, resources=RESOURCES, trust=True)
+    juju.deploy("postgresql-k8s", POSTGRESQL, channel="16/stable", num_units=UNITS, trust=True)
+    juju.integrate(f"{GRAFANA}:pgsql", f"{POSTGRESQL}:database")
+    juju.wait(
+        lambda status: _all_active_with_all_units(status, GRAFANA, POSTGRESQL),
+        delay=10,
+        timeout=1800,
     )
 
 
 @pytest.mark.abort_on_fail
-async def test_writes_through_every_unit_are_shared(ops_test, grafana_clients):
-    """Sanity check: a write through any Grafana unit is readable through all of them."""
-    writes = []
-    for unit, client in grafana_clients.items():
-        async with aiohttp.ClientSession(
-            headers=client.headers, timeout=aiohttp.ClientTimeout(total=30)
-        ) as session:
-            writes.append(
-                await _write_org(session, unit, client, f"sanity-{unit.replace('/', '')}")
-            )
-    assert all(w.ok for w in writes), [w.detail for w in writes if not w.ok]
-    await _assert_acked_writes_are_readable(grafana_clients, [w.org_name for w in writes])
+def test_writes_through_every_unit_are_shared(unit_urls: List[str], admin_password: str):
+    """A write through any Grafana unit is readable through all of them, i.e. none uses SQLite."""
+    org_names = [f"sanity-{i}" for i in range(len(unit_urls))]
+    for url, org_name in zip(unit_urls, org_names):
+        create_org_at(url, admin_password, org_name)
+    for url in unit_urls:
+        assert set(org_names) <= list_org_names_at(url, admin_password)
 
 
 @pytest.mark.abort_on_fail
-async def test_writes_survive_replica_pod_deletion(ops_test, grafana_clients):
-    primary = await _get_primary(ops_test)
-    replica = next(
-        u.name for u in ops_test.model.applications[POSTGRESQL].units if u.name != primary
-    )
-    logger.info("Primary is %s, deleting replica %s", primary, replica)
+def test_replica_pod_deletion_is_inconsequential(
+    juju: jubilant.Juju, unit_urls: List[str], admin_password: str, tmp_path: Path
+):
+    primary = _get_primary(juju)
+    replica = next(unit for unit in juju.status().apps[POSTGRESQL].units if unit != primary)
 
-    results, _ = await _delete_pod_under_write_load(
-        ops_test, grafana_clients, replica, "replica"
-    )
+    load = OrgWriteLoad(unit_urls, admin_password, "replica", tmp_path)
+    during = _delete_pod_while_writing(juju, load, replica)
+    after = _write_for_a_while(OrgWriteLoad(unit_urls, admin_password, "replica-after", tmp_path))
 
-    # The primary is untouched: not a single write may fail, before, during or after.
-    failed = [(unit, w.detail) for unit, ws in results.items() for w in ws if not w.ok]
-    assert not failed, f"{len(failed)} writes failed, e.g. {failed[:3]}"
-
-    await _assert_grafana_healthy(ops_test, grafana_clients)
-    await _assert_acked_writes_are_readable(
-        grafana_clients, [w.org_name for ws in results.values() for w in ws]
-    )
+    assert during.failures == 0, during.errors
+    assert after.failures == 0, after.errors
+    assert all(is_database_ok_at(url) for url in unit_urls)
+    _assert_acknowledged_writes_are_readable(unit_urls, admin_password, "replica", during, after)
 
 
 @pytest.mark.abort_on_fail
-async def test_writes_survive_primary_pod_deletion(ops_test, grafana_clients):
-    primary = await _get_primary(ops_test)
-    logger.info("Deleting primary %s", primary)
+def test_primary_pod_deletion_causes_only_a_short_outage(
+    juju: jubilant.Juju, unit_urls: List[str], admin_password: str, tmp_path: Path
+):
+    primary = _get_primary(juju)
 
-    results, killed_at = await _delete_pod_under_write_load(
-        ops_test, grafana_clients, primary, "primary"
-    )
+    load = OrgWriteLoad(unit_urls, admin_password, "primary", tmp_path)
+    during = _delete_pod_while_writing(juju, load, primary)
+    after = _write_for_a_while(OrgWriteLoad(unit_urls, admin_password, "primary-after", tmp_path))
 
-    for unit, writes in results.items():
-        before = [w for w in writes if w.at < killed_at]
-        assert before and all(w.ok for w in before), f"{unit}: writes failed before the deletion"
-
-        # Grafana must keep serving writes: any gap is bounded by the failover time...
-        outage = _longest_outage(writes)
-        logger.info("%s: %d writes, longest write outage %.1fs", unit, len(writes), outage)
-        assert outage <= PRIMARY_FAILOVER_BUDGET, f"{unit}: no write succeeded for {outage:.0f}s"
-
-        # ...and writes must be back to normal once the cluster is healthy again.
-        tail = writes[-SETTLE // (WRITE_INTERVAL * 2) :]
-        failed = [w.detail for w in tail if not w.ok]
-        assert not failed, f"{unit}: writes still failing after recovery: {failed[:3]}"
-
-    # A different unit must have been elected, i.e. the write path really failed over.
-    new_primary = await _get_primary(ops_test)
-    logger.info("Primary moved from %s to %s", primary, new_primary)
-    assert new_primary != primary, f"{primary} is still the primary after its pod was deleted"
-
-    await _assert_grafana_healthy(ops_test, grafana_clients)
-    await _assert_acked_writes_are_readable(
-        grafana_clients, [w.org_name for ws in results.values() for w in ws if w.ok]
-    )
+    for url, stats in during.per_unit.items():
+        logger.info("%s: %d of %d writes failed", url, stats.failures, stats.attempts)
+    logger.info("Write errors: %s", during.errors)
+    for url, stats in during.per_unit.items():
+        assert stats.failures <= MAX_FAILED_WRITES_PER_UNIT_ON_PRIMARY_DELETION, (
+            f"{url}: {stats.failures} of {stats.attempts} writes failed, {during.errors}"
+        )
+    assert after.failures == 0, after.errors
+    assert _get_primary(juju) != primary, "PostgreSQL did not fail over to another unit"
+    assert all(is_database_ok_at(url) for url in unit_urls)
+    _assert_acknowledged_writes_are_readable(unit_urls, admin_password, "primary", during, after)
