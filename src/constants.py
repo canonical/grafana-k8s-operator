@@ -14,6 +14,7 @@ DATABASE_PATH = "/var/lib/grafana/grafana.db"
 OAUTH_SCOPES = "openid email offline_access"
 OAUTH_GRANT_TYPES = ["authorization_code", "refresh_token"]
 GRAFANA_WORKLOAD = "grafana"
+GRAFANA_HEALTH_CHECK = "grafana-api-health"
 VALID_AUTHENTICATION_MODES = {"proxy"}
 CONFIG_PATH = "/etc/grafana/grafana-config.ini"
 PROVISIONING_PATH = "/etc/grafana/provisioning"

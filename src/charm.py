@@ -22,7 +22,7 @@ import os
 import socket
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, cast, Optional
+from typing import Any, Dict, cast, Optional, Union
 from urllib.parse import urlparse
 
 from cosl import JujuTopology
@@ -32,6 +32,8 @@ from ops import (
     BlockedStatus,
     CollectStatusEvent,
     EventBase,
+    PebbleCheckFailedEvent,
+    PebbleCheckRecoveredEvent,
     RelationBrokenEvent,
     StatusBase,
     main,
@@ -246,6 +248,7 @@ class GrafanaCharm(CharmBase):
                                         provision_own_dashboard = self._provision_own_dashboard,
                                         scheme=self._scheme,
                                         ingress_ready=self.ingress.is_ready(),
+                                        health_check_url=f"{self.internal_url}/api/health",
                                         )
 
         self.framework.observe(
@@ -281,6 +284,10 @@ class GrafanaCharm(CharmBase):
         )
 
         self.framework.observe(self.on.collect_unit_status, self._on_collect_unit_status)
+        # Wake the charm when the /api/health check changes state, so collect-unit-status
+        # refreshes the unit status instead of leaving it stale until the next hook.
+        self.framework.observe(self.on["grafana"].pebble_check_failed, self._on_pebble_check)
+        self.framework.observe(self.on["grafana"].pebble_check_recovered, self._on_pebble_check)
 
         all_events.add(IngressPerAppReadyEvent)
         all_events.add(IngressPerAppRevokedEvent)
@@ -527,6 +534,9 @@ class GrafanaCharm(CharmBase):
             direct_url=internal_url,
         )
 
+    def _on_pebble_check(self, event: Union[PebbleCheckFailedEvent, PebbleCheckRecoveredEvent]):
+        logger.info("Pebble check %s is now %s", event.info.name, event.info.status)
+
     def _on_collect_unit_status(self, e: CollectStatusEvent):
         e.add_status(ActiveStatus())
         if status := self._check_wrong_relations():
@@ -535,6 +545,7 @@ class GrafanaCharm(CharmBase):
             e.add_status(BlockedStatus("Invalid dashboards. See debug-log"))
         e.add_status(self.resource_patch.get_status())
         e.add_status(self._grafana_config.get_status())
+        e.add_status(self._grafana_service.get_status())
 
 
     def _on_database_changed(self, _: EventBase) -> None:

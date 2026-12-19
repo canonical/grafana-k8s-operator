@@ -19,12 +19,14 @@ import os
 import hashlib
 import logging
 from typing import Callable, Dict, List, Optional, cast
-from ops import Container
+from ops import ActiveStatus, Container, StatusBase, WaitingStatus
 import re
 from ops.pebble import (
     APIError,
     ConnectionError,
     ChangeError,
+    Check,
+    CheckStatus,
     ExecError,
     Layer,
     PathError,
@@ -40,6 +42,7 @@ from constants import (
     OAUTH_SCOPES,
     PROFILING_PORT,
     GRAFANA_WORKLOAD,
+    GRAFANA_HEALTH_CHECK,
     CONFIG_PATH,
     WORKLOAD_PORT,
     PROVISIONING_PATH,
@@ -67,6 +70,7 @@ class Grafana:
                 provision_own_dashboard: bool = False,
                 scheme: str = "http",
                 ingress_ready: bool = False,
+                health_check_url: Optional[str] = None,
                 ) -> None:
         """A class to bring up and check a Grafana server."""
         self._container = container
@@ -82,6 +86,7 @@ class Grafana:
         self._current_datasources_hash = None
         self._scheme =  scheme
         self.ingress_ready = ingress_ready
+        self._health_check_url = health_check_url
 
     @property
     def grafana_version(self) -> str:
@@ -234,7 +239,33 @@ class Grafana:
             }
         )
 
+        if self._health_check_url:
+            layer.checks[GRAFANA_HEALTH_CHECK] = Check(
+                GRAFANA_HEALTH_CHECK,
+                {
+                    "override": "replace",
+                    "level": "ready",
+                    "threshold": 3,
+                    # /api/health reports 503 when Grafana's database is failing,
+                    # so this also catches a broken DB while the process keeps running.
+                    "http": {"url": self._health_check_url},
+                },
+            )
+
         return layer
+
+    def get_status(self) -> StatusBase:
+        """Status derived from the Pebble check on /api/health. Intended for collect-unit-status."""
+        if not self._container.can_connect():
+            return ActiveStatus()
+        try:
+            checks = self._container.get_checks(GRAFANA_HEALTH_CHECK)
+        except (APIError, ConnectionError):
+            return ActiveStatus()
+        check = checks.get(GRAFANA_HEALTH_CHECK)
+        if check and check.status == CheckStatus.DOWN:
+            return WaitingStatus("Grafana /api/health check is failing; see debug-log")
+        return ActiveStatus()
 
     @property
     def current_config_hash(self) -> str:
