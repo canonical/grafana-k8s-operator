@@ -244,7 +244,9 @@ class Grafana:
                 GRAFANA_HEALTH_CHECK,
                 {
                     "override": "replace",
-                    "level": "ready",
+                    # No "level": on Kubernetes, Juju wires Pebble's ready/alive levels into the
+                    # pod's readiness/liveness probes. This check should only drive the unit
+                    # status, not take the pod out of service or restart it.
                     "threshold": 3,
                     # /api/health reports 503 when Grafana's database is failing,
                     # so this also catches a broken DB while the process keeps running.

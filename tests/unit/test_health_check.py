@@ -17,7 +17,8 @@ def test_layer_has_api_health_check(ctx, base_state):
         checks = mgr.charm.unit.get_container("grafana").get_plan().checks
 
     check = checks[GRAFANA_HEALTH_CHECK].to_dict()
-    assert check["level"] == "ready"
+    # Must not be "ready" or "alive": Juju maps those to Kubernetes probes.
+    assert "level" not in check
     assert check["http"]["url"] == f"http://{GRAFANA_FQDN}:3000/api/health"
 
 
@@ -27,11 +28,11 @@ def _state_with_check(base_state, status):
         container,
         layers={
             "grafana": Layer(
-                {"checks": {GRAFANA_HEALTH_CHECK: {"override": "replace", "level": "ready",
+                {"checks": {GRAFANA_HEALTH_CHECK: {"override": "replace",
                                                    "http": {"url": "http://localhost:3000/api/health"}}}}
             )
         },
-        check_infos={CheckInfo(GRAFANA_HEALTH_CHECK, level="ready", status=status)},
+        check_infos={CheckInfo(GRAFANA_HEALTH_CHECK, status=status)},
     )
     return replace(base_state, containers={container}), container
 
